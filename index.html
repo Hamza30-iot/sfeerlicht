@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sfeerverlichting BLE</title>
+  <!--
+    Bronnen:
+    - Random Nerd Tutorials - https://randomnerdtutorials.com/esp32-web-bluetooth/ (11/12/2026)
+    - MDN Web Bluetooth API - https://developer.mozilla.org/en-US/docs/Web/API/Web_Bluetooth_API (11/12/2026)
+    - Claude (2026) - Claude Opus 5.5 - hulp bij het schrijven en uitleggen van de code
+  -->
+  <style>
+    body { font-family: Arial, sans-serif; background: #1e2230; margin: 0; padding: 16px; color: #222; }
+    .kaart { background: white; max-width: 420px; margin: 0 auto 16px auto; padding: 16px; border-radius: 12px; }
+    h1 { font-size: 24px; margin: 0 0 4px 0; }
+    .klein { font-size: 13px; color: #666; }
+    button { width: 100%; padding: 16px; margin-top: 10px; font-size: 18px; border: none; border-radius: 10px; color: white; }
+    button:disabled { opacity: 0.4; }
+    .rij { display: flex; gap: 10px; }
+    #connectBleButton { background: #2b6cd4; }
+    #disconnectBleButton { background: #777; }
+    #aanButton { background: #e0a030; }
+    #uitButton { background: #444; }
+    #roodButton { background: #d43b2b; }
+    #groenButton { background: #2e9e4f; }
+    #blauwButton { background: #2b6cd4; }
+    .status { font-size: 22px; font-weight: bold; margin: 8px 0; }
+  </style>
+</head>
+<body>
+
+  <div class="kaart">
+    <h1>Sfeerverlichting</h1>
+    <div class="klein">BLE-verbinding: <strong id="bleState">niet verbonden</strong></div>
+    <button id="connectBleButton">Verbinden</button>
+    <button id="disconnectBleButton" disabled>Verbreken</button>
+  </div>
+
+  <div class="kaart">
+    <div class="klein">Status van de ESP32</div>
+    <div class="status" id="retrievedValue">-</div>
+    <div class="klein">Laatst ontvangen om: <span id="timestamp">-</span></div>
+  </div>
+
+  <div class="kaart">
+    <div class="klein">Bediening</div>
+    <div class="rij">
+      <button id="aanButton" disabled>Aan</button>
+      <button id="uitButton" disabled>Uit</button>
+    </div>
+    <div class="rij">
+      <button id="roodButton" disabled>Rood</button>
+      <button id="groenButton" disabled>Groen</button>
+      <button id="blauwButton" disabled>Blauw</button>
+    </div>
+    <p class="klein">Laatst verstuurd: <span id="latestValueSent">-</span></p>
+  </div>
+
+<script>
+  // ---------- instellingen: moeten exact gelijk zijn aan config.h van de ESP32 ----------
+  const deviceName = "Sfeerlicht-Hamza";
+  const bleService = "19b10000-e8f2-537e-4f6c-d104768a1214";
+  const statusCharacteristic = "19b10001-e8f2-537e-4f6c-d104768a1214";  // ESP32 -> gsm (notify)
+  const lichtCharacteristic = "19b10002-e8f2-537e-4f6c-d104768a1214";   // gsm -> ESP32 (write)
+
+  // dezelfde commando's als in config.h
+  const COMMANDO_UIT = 0;
+  const COMMANDO_AAN = 1;
+  const COMMANDO_ROOD = 2;
+  const COMMANDO_GROEN = 3;
+  const COMMANDO_BLAUW = 4;
+
+  // ---------- HTML-elementen ophalen ----------
+  const connectButton = document.getElementById("connectBleButton");
+  const disconnectButton = document.getElementById("disconnectBleButton");
+  const aanButton = document.getElementById("aanButton");
+  const uitButton = document.getElementById("uitButton");
+  const roodButton = document.getElementById("roodButton");
+  const groenButton = document.getElementById("groenButton");
+  const blauwButton = document.getElementById("blauwButton");
+  const bleStateContainer = document.getElementById("bleState");
+  const retrievedValue = document.getElementById("retrievedValue");
+  const latestValueSent = document.getElementById("latestValueSent");
+  const timestampContainer = document.getElementById("timestamp");
+
+  // ---------- variabelen voor de verbinding ----------
+  let bleServer;
+  let bleServiceFound;
+  let statusCharacteristicFound;
+
+  // ---------- EVENT LISTENERS: wat gebeurt er bij een klik? ----------
+  connectButton.addEventListener("click", () => {
+    if (isWebBluetoothEnabled()) {
+      connectToDevice();
+    }
+  });
+  disconnectButton.addEventListener("click", disconnectDevice);
+  aanButton.addEventListener("click", () => writeOnCharacteristic(COMMANDO_AAN, "aan (warm wit)"));
+  uitButton.addEventListener("click", () => writeOnCharacteristic(COMMANDO_UIT, "uit"));
+  roodButton.addEventListener("click", () => writeOnCharacteristic(COMMANDO_ROOD, "rood"));
+  groenButton.addEventListener("click", () => writeOnCharacteristic(COMMANDO_GROEN, "groen"));
+  blauwButton.addEventListener("click", () => writeOnCharacteristic(COMMANDO_BLAUW, "blauw"));
+
+
+  // Kan deze browser Web Bluetooth gebruiken? (Chrome op Android of pc)
+  function isWebBluetoothEnabled() {
+    if (!navigator.bluetooth) {
+      bleStateContainer.innerHTML = "Web Bluetooth werkt niet in deze browser, gebruik Chrome";
+      return false;
+    }
+    return true;
+  }
+
+
+  // ---------- 1. VERBINDING LEGGEN ----------
+  function connectToDevice() {
+    // requestDevice() opent het koppelvenster van de browser
+    navigator.bluetooth.requestDevice({
+      filters: [{ name: deviceName }],
+      optionalServices: [bleService]
+    })
+    .then(device => {
+      bleStateContainer.innerHTML = "verbinden met " + device.name + "...";
+      // event: als de verbinding wegvalt, wordt onDisconnected() uitgevoerd
+      device.addEventListener("gattserverdisconnected", onDisconnected);
+      return device.gatt.connect();
+    })
+
+    // de service ophalen via het UUID
+    .then(gattServer => {
+      bleServer = gattServer;
+      return bleServer.getPrimaryService(bleService);
+    })
+
+    // de status-characteristic ophalen
+    .then(service => {
+      bleServiceFound = service;
+      return service.getCharacteristic(statusCharacteristic);
+    })
+
+    // notificaties inschakelen voor de status
+    .then(characteristic => {
+      statusCharacteristicFound = characteristic;
+      // event: elke keer de ESP32 notify() doet, wordt handleCharacteristicChange() uitgevoerd
+      characteristic.addEventListener("characteristicvaluechanged", handleCharacteristicChange);
+      return characteristic.startNotifications();
+    })
+
+    // meteen de huidige status 1 keer lezen, zodat je hem ziet zonder te wachten
+    .then(() => statusCharacteristicFound.readValue())
+    .then(waarde => {
+      toonStatus(new TextDecoder().decode(waarde));
+      bleStateContainer.innerHTML = "verbonden met " + deviceName;
+      zetKnoppen(true);
+    })
+    .catch(error => {
+      console.log("Fout bij verbinden: ", error);
+      bleStateContainer.innerHTML = "verbinden mislukt";
+    });
+  }
+
+
+  // ---------- 2. COMMANDO VERSTUREN (gsm -> ESP32) ----------
+  function writeOnCharacteristic(value, naam) {
+    if (bleServer && bleServer.connected) {
+      bleServiceFound.getCharacteristic(lichtCharacteristic)
+      .then(characteristic => {
+        const data = new Uint8Array([value]);    // het getal omzetten naar 1 byte
+        return characteristic.writeValue(data);  // naar de ESP32 schrijven -> daar start onWrite()
+      })
+      .then(() => {
+        // HIER WORDT HET SCHERM BIJGEWERKT na het versturen:
+        latestValueSent.innerHTML = naam;
+        console.log("Commando verstuurd:", value);
+      })
+      .catch(error => console.error("Fout bij schrijven: ", error));
+    }
+  }
+
+
+  // ---------- 3. NOTIFICATIE ONTVANGEN (ESP32 -> gsm) ----------
+  function handleCharacteristicChange(event) {
+    // de ontvangen bytes omzetten naar leesbare tekst
+    const value = new TextDecoder().decode(event.target.value);
+    console.log("Ontvangen status: ", value);
+    toonStatus(value);
+  }
+
+
+  // De status op het scherm zetten
+  function toonStatus(value) {
+    // HIER WORDEN DE HTML-ELEMENTEN BIJGEWERKT met de status van de ESP32:
+    retrievedValue.innerHTML = value;
+    timestampContainer.innerHTML = new Date().toLocaleTimeString();
+  }
+
+
+  // ---------- 4. VERBINDING VERBREKEN ----------
+  function disconnectDevice() {
+    if (bleServer && bleServer.connected) {
+      if (statusCharacteristicFound) {
+        statusCharacteristicFound.stopNotifications()
+        .then(() => bleServer.disconnect())
+        .catch(error => console.log("Fout bij verbreken: ", error));
+      }
+      else {
+        bleServer.disconnect();
+      }
+    }
+  }
+
+  // event van de browser: de verbinding is weg (zelf verbroken of ESP32 uit)
+  function onDisconnected() {
+    bleStateContainer.innerHTML = "niet verbonden";
+    zetKnoppen(false);
+  }
+
+  // knoppen aan- of uitzetten, zodat je niet kunt drukken zonder verbinding
+  function zetKnoppen(verbonden) {
+    aanButton.disabled = !verbonden;
+    uitButton.disabled = !verbonden;
+    roodButton.disabled = !verbonden;
+    groenButton.disabled = !verbonden;
+    blauwButton.disabled = !verbonden;
+    disconnectButton.disabled = !verbonden;
+    connectButton.disabled = verbonden;
+  }
+</script>
+</body>
+</html>
